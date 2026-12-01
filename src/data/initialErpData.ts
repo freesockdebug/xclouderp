@@ -1860,6 +1860,21 @@ CREATE TABLE IF NOT EXISTS public.erp_domain_records (
 CREATE INDEX IF NOT EXISTS idx_erp_domain_records_tenant_type
   ON public.erp_domain_records (tenant_id, entity_type);
 
+CREATE INDEX IF NOT EXISTS idx_erp_domain_records_type_tenant_id
+  ON public.erp_domain_records (entity_type, tenant_id, record_id);
+
+CREATE INDEX IF NOT EXISTS idx_erp_domain_records_orders_purchase_date
+  ON public.erp_domain_records (entity_type, tenant_id, (payload->>'purchaseDate') DESC)
+  WHERE entity_type = 'orders';
+
+CREATE INDEX IF NOT EXISTS idx_erp_domain_records_orders_status
+  ON public.erp_domain_records (entity_type, tenant_id, (payload->>'orderStatus'))
+  WHERE entity_type = 'orders';
+
+CREATE INDEX IF NOT EXISTS idx_erp_domain_records_ledgers_occurred_at
+  ON public.erp_domain_records (entity_type, tenant_id, (payload->>'occurredAt') DESC)
+  WHERE entity_type = 'warehouseLedgers';
+
 ALTER TABLE public.sys_tenants ENABLE ROW LEVEL SECURITY;
 ALTER TABLE public.sys_subscription_plans ENABLE ROW LEVEL SECURITY;
 ALTER TABLE public.erp_domain_records ENABLE ROW LEVEL SECURITY;

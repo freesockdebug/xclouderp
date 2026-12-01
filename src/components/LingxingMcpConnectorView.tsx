@@ -191,9 +191,7 @@ export const LingxingMcpConnectorView: React.FC<LingxingMcpConnectorViewProps> =
   const [adProfileIds, setAdProfileIds] = useState<string[]>([]);
 
   const [scheduler, setScheduler] = useState<SchedulerStatusView | null>(null);
-  const [schedulerInterval, setSchedulerInterval] = useState<number>(
-    currentPlan?.syncIntervalMinutes || 15
-  );
+  const [schedulerInterval, setSchedulerInterval] = useState<number>(60);
   const [orderSyncDays, setOrderSyncDays] = useState<number>(DEFAULT_ORDER_SYNC_DAYS);
   const [syncMode, setSyncMode] = useState<LingxingSyncMode>('INCREMENTAL');
   const [isUpdatingScheduler, setIsUpdatingScheduler] = useState(false);
@@ -1590,10 +1588,11 @@ export const LingxingMcpConnectorView: React.FC<LingxingMcpConnectorViewProps> =
               }}
               className="px-2.5 py-1.5 text-xs font-mono bg-slate-50 dark:bg-slate-800 border border-slate-300 dark:border-slate-700 rounded text-slate-900 dark:text-slate-100"
             >
-              <option value={5}>每 5 分钟</option>
-              <option value={15}>每 15 分钟 (PRO 默认)</option>
+              <option value={15}>每 15 分钟 (高频)</option>
               <option value={30}>每 30 分钟</option>
-              <option value={60}>每 60 分钟</option>
+              <option value={60}>每 60 分钟 (省流推荐)</option>
+              <option value={120}>每 2 小时 (超低用量)</option>
+              <option value={360}>每 6 小时 (极简用量)</option>
             </select>
             <button
               type="button"

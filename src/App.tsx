@@ -239,6 +239,7 @@ export default function App() {
   const dbHydratedRef = useRef<boolean>(false);
   const prevSnapshotRef = useRef<ErpDatabaseSnapshot>(createEmptyErpSnapshot());
   const loadedEntitiesRef = useRef<Set<ErpEntityType>>(new Set());
+  const loadedPageTimestampsRef = useRef<Map<string, number>>(new Map());
 
   const currentSnapshot = useMemo<ErpDatabaseSnapshot>(
     () => ({
@@ -1929,10 +1930,17 @@ export default function App() {
     ]
   );
 
-  // Per-page on-demand backend data loading: fetches ONLY the entities required by the active page
+  // Per-page on-demand backend data loading with 5-minute client cache to prevent tab-switch Supabase egress
   useEffect(() => {
     if (!authUser || !hasBootstrapped || dbStatus !== 'LOADED') return;
     if (portalMode === 'TENANT_WORKSPACE' && (!currentTenant || !activeMember)) return;
+
+    const CLIENT_PAGE_CACHE_TTL_MS = 300_000;
+    const pageCacheKey = `${portalMode}|${activePageId}|${currentTenant?.id || 'platform'}|${activeMember?.id || 'none'}|${activeMemberAllowedShopsKey}|v${backendQueryVersion}`;
+    const lastFetchedAt = loadedPageTimestampsRef.current.get(pageCacheKey) || 0;
+    if (Date.now() - lastFetchedAt < CLIENT_PAGE_CACHE_TTL_MS) {
+      return;
+    }
 
     const ctrl = new AbortController();
     void fetchErpPageData({
@@ -1943,10 +1951,11 @@ export default function App() {
       signal: ctrl.signal,
     }).then((res) => {
       if (ctrl.signal.aborted || !res.ok) return;
+      loadedPageTimestampsRef.current.set(pageCacheKey, Date.now());
       // Avoid overwriting server-paginated tables when on-demand page fetch returns a trimmed subset
       const fullEditableKeys = res.requiredEntities.filter(
         (k) =>
-          !(k === 'orders' && (activePageId === 'overview' || activePageId === 'product_performance' || activePageId === 'lingxing'))
+          !(k === 'orders' && (activePageId === 'overview' || activePageId === 'product_performance' || activePageId === 'lingxing' || activePageId === 'finance'))
       );
       hydrateEntitiesSilently(res.data, fullEditableKeys);
       if (res.entityCounts) {

@@ -31,7 +31,10 @@ import {
 import {
   BOOTSTRAP_ENTITY_TYPES,
   PAGE_ENTITY_REQUIREMENTS,
+  SERVER_CACHE_TTL_MS,
+  buildOrderWindowCutoffDate,
   executePagedEntityQuery,
+  sanitizePostgrestSearchTerm,
 } from '../../src/services/backendDataEngine';
 import {
   handleWorkerRequest,
@@ -39,8 +42,10 @@ import {
 } from '../../worker';
 import { createSignedSessionToken } from '../../src/services/authService';
 import {
+  DEFAULT_SCHEDULER_INTERVAL_MINUTES,
   resetLingxingSchedulerStateForTest,
   shouldRunCloudflareCronNow,
+  shouldSkipSlowDomainInIncrementalRun,
 } from '../../src/services/lingxingAutoSyncRunner';
 
 const DOMAIN = '01-core-infra-and-sync';
@@ -945,6 +950,77 @@ export const coreInfraAuditSuite: DomainAuditSuite = {
         return violations;
       },
     },
+    {
+      id: 'INFRA-ADV-16',
+      domain: DOMAIN,
+      docPath: DOC_PATH,
+      title: 'Supabase 流量与用量防超限红线（定时同步轻量上下文、裁剪零 payload 下载、PostgREST 下推与真库分页）',
+      historicalContext:
+        '历史版本中定时任务每 15 分钟调用 loadErpDatabaseSnapshot 全量拉取 26 张表、裁剪订单时 select(record_id, payload) 拉取全表订单、分页接口先拉全表再切片且缓存仅 30 秒，极易导致 Supabase Egress/IO 用量爆表。',
+      remediation:
+        '定时同步必须调用 loadLightweightSyncContext 并启用慢变域分级跳过；persistLingxingSyncedEntities 裁剪订单严禁 select payload 并下推 payload->>purchaseDate；server.ts/worker.ts 的 /api/erp/query 必须走 queryEntityDirectFromSupabase 真库 range 分页且保留 5 分钟缓存。',
+      check(ctx) {
+        const violations: AuditViolation[] = [];
+        const runnerCode = ctx.readFile('src/services/lingxingAutoSyncRunner.ts');
+        const dbCode = ctx.readFile('src/services/erpDatabaseService.ts');
+        const engineCode = ctx.readFile('src/services/backendDataEngine.ts');
+        const serverCode = ctx.readFile('server.ts');
+        const workerCode = ctx.readFile('worker.ts');
+
+        if (
+          runnerCode.includes('loadErpDatabaseSnapshot(') ||
+          !runnerCode.includes('loadLightweightSyncContext') ||
+          !runnerCode.includes('shouldSkipSlowDomainInIncrementalRun')
+        ) {
+          violations.push({
+            ruleId: 'INFRA-ADV-16',
+            domain: DOMAIN,
+            docPath: DOC_PATH,
+            title: 'lingxingAutoSyncRunner.ts 定时同步仍引用全量 loadErpDatabaseSnapshot 或缺失慢变域省流跳过机制',
+            historicalContext: '定时同步每次运行不得下载全量 26 张表，应仅查租户/计数/PENDING 订单并按 6 小时分级刷新慢变域。',
+            file: 'src/services/lingxingAutoSyncRunner.ts',
+            remediation: '使用 loadLightweightSyncContext 与 shouldSkipSlowDomainInIncrementalRun 替代全量快照下载。',
+          });
+        }
+
+        if (
+          /\.select\(\s*useOrderWindowGuard\s*\?\s*['"]record_id,\s*payload['"]/.test(dbCode) ||
+          !dbCode.includes('loadLightweightSyncContext') ||
+          !dbCode.includes("gte('payload->>purchaseDate'")
+        ) {
+          violations.push({
+            ruleId: 'INFRA-ADV-16',
+            domain: DOMAIN,
+            docPath: DOC_PATH,
+            title: 'erpDatabaseService.ts 裁剪订单仍拉取 payload 或缺失 PostgREST purchaseDate 下推与轻量同步上下文',
+            historicalContext: '裁剪陈旧 lx-* 订单时必须仅 select record_id 并将 purchaseDate 窗口过滤下推到 PostgreSQL。',
+            file: 'src/services/erpDatabaseService.ts',
+            remediation: '在 persistLingxingSyncedEntities 裁剪查询中仅 select("record_id") 并附加 gte("payload->>purchaseDate", orderWindowStart)。',
+          });
+        }
+
+        if (
+          !engineCode.includes('queryEntityDirectFromSupabase') ||
+          !engineCode.includes('sanitizePostgrestSearchTerm') ||
+          !engineCode.includes("payload->>orderStatus") ||
+          !engineCode.includes("payload->>purchaseDate") ||
+          !serverCode.includes('queryEntityDirectFromSupabase') ||
+          !workerCode.includes('queryEntityDirectFromSupabase')
+        ) {
+          violations.push({
+            ruleId: 'INFRA-ADV-16',
+            domain: DOMAIN,
+            docPath: DOC_PATH,
+            title: 'backendDataEngine.ts / server.ts / worker.ts 缺失 PostgREST 下推过滤或真库分页 queryEntityDirectFromSupabase',
+            historicalContext: '大表分页与页面加载必须将筛选与 range 切片下推到 Supabase PostgreSQL，禁止拉全表到内存切片。',
+            file: 'src/services/backendDataEngine.ts',
+            remediation: '在 backendDataEngine.ts 保留 queryEntityDirectFromSupabase 与 sanitizePostgrestSearchTerm，并在 server.ts 与 worker.ts 的 /api/erp/query 中调用。',
+          });
+        }
+
+        return violations;
+      },
+    },
   ],
   async verify() {
     const violations: AuditViolation[] = [];
@@ -1789,6 +1865,37 @@ export const coreInfraAuditSuite: DomainAuditSuite = {
       resetWorkerRuntimeDbConfigForTest();
       resetLingxingSchedulerStateForTest();
     }
+
+    // Memory fault injection for INFRA-ADV-16: Supabase egress protection invariants
+    const sanitized = sanitizePostgrestSearchTerm('B09X1,payload->>id.eq.1,(*"%\';)   ABC');
+    const cutoff7d = buildOrderWindowCutoffDate('7D', Date.parse('2026-04-15T12:00:00Z'));
+    const nowMs = Date.parse('2026-04-15T12:00:00Z');
+    const freshWatermark = { lastSyncedAt: '2026-04-15 10:30:00', mode: 'INCREMENTAL' as const, strategy: 'FULL_SNAPSHOT' as const };
+    const staleWatermark = { lastSyncedAt: '2026-04-15 02:00:00', mode: 'INCREMENTAL' as const, strategy: 'FULL_SNAPSHOT' as const };
+
+    if (
+      SERVER_CACHE_TTL_MS < 180_000 ||
+      DEFAULT_SCHEDULER_INTERVAL_MINUTES < 30 ||
+      /[,()'"\\*%;]/.test(sanitized) ||
+      !sanitized.includes('B09X1') ||
+      !sanitized.includes('ABC') ||
+      cutoff7d !== '2026-04-06' ||
+      !shouldSkipSlowDomainInIncrementalRun('SEARCH_TERMS', 'INCREMENTAL', freshWatermark, nowMs) ||
+      shouldSkipSlowDomainInIncrementalRun('SEARCH_TERMS', 'INCREMENTAL', staleWatermark, nowMs) ||
+      shouldSkipSlowDomainInIncrementalRun('SEARCH_TERMS', 'FULL', freshWatermark, nowMs) ||
+      shouldSkipSlowDomainInIncrementalRun('ORDERS', 'INCREMENTAL', freshWatermark, nowMs)
+    ) {
+      violations.push({
+        ruleId: 'INFRA-ADV-16',
+        domain: DOMAIN,
+        docPath: DOC_PATH,
+        title: '内存故障注入失败: PostgREST 搜索净化、省流慢变域分级跳过、订单窗口截断日期或默认缓存/同步间隔契约异常',
+        historicalContext: '必须同时保障 PostgREST .or() 过滤安全防注入、慢变域 6 小时省流跳过、快变订单域持续同步以及 >= 3 分钟后端缓存。',
+        file: 'src/services/backendDataEngine.ts',
+        remediation: '检查 sanitizePostgrestSearchTerm、buildOrderWindowCutoffDate、SERVER_CACHE_TTL_MS 与 shouldSkipSlowDomainInIncrementalRun 实现。',
+      });
+    }
+
     return violations;
   },
 };

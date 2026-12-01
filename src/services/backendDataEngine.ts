@@ -150,6 +150,7 @@ export interface PagedEntityQuerySummary {
   revenueUsd?: number;
   excludedCanceledCount?: number;
   excludedReplacementCount?: number;
+  isPageOnly?: boolean;
 }
 
 export interface PagedEntityQueryResult<T = unknown> {
@@ -428,7 +429,7 @@ export function executePagedEntityQuery<T = unknown>(
 }
 
 // ============================================================================
-// Server-Side Targeted Supabase Fetcher with Short-TTL Entity Cache
+// Server-Side Targeted Supabase Fetcher with Egress-Safe Caching & Pushdown
 // ============================================================================
 
 interface CachedEntitySlice {
@@ -436,17 +437,128 @@ interface CachedEntitySlice {
   fetchedAtMs: number;
 }
 
-const SERVER_CACHE_TTL_MS = 30_000;
-const entitySliceCache = new Map<string, CachedEntitySlice>();
+interface CachedBootstrapResult {
+  result: {
+    status: DatabaseLoadStatus;
+    message: string;
+    recordCount: number;
+    data: Partial<Record<ErpEntityType, unknown[]>>;
+  };
+  fetchedAtMs: number;
+}
 
-function buildCacheKey(projectUrl: string, entityType: ErpEntityType, tenantId?: string): string {
+interface CachedCountsResult {
+  counts: Partial<Record<ErpEntityType, number>>;
+  fetchedAtMs: number;
+}
+
+interface CachedDirectQueryResult {
+  result: { ok: boolean; message?: string } & PagedEntityQueryResult<unknown>;
+  fetchedAtMs: number;
+}
+
+export const SERVER_CACHE_TTL_MS = 300_000; // 5 minutes to dramatically cut repeated Supabase egress
+const DIRECT_QUERY_CACHE_TTL_MS = 60_000; // 60 seconds for identical paginated table queries
+
+const entitySliceCache = new Map<string, CachedEntitySlice>();
+const inFlightSliceRequests = new Map<string, Promise<BackendEntityFetchResult>>();
+const bootstrapCache = new Map<string, CachedBootstrapResult>();
+const entityCountsCache = new Map<string, CachedCountsResult>();
+const directQueryCache = new Map<string, CachedDirectQueryResult>();
+
+export interface EntitySliceQueryOptions {
+  orderStatusEquals?: string;
+  purchaseDateGte?: string;
+  allowedShopIds?: string[];
+  maxPages?: number;
+}
+
+const SHOP_SCOPED_ENTITIES = new Set<ErpEntityType>([
+  'orders',
+  'listings',
+  'adCampaigns',
+  'settlements',
+]);
+
+/**
+ * Strips PostgREST filter syntax characters (, () ' " \ * % ;) from user-supplied search input
+ * so `.or()` filters stay strictly parameterized and immune to PostgREST operator injection.
+ */
+export function sanitizePostgrestSearchTerm(raw: string): string {
+  return String(raw || '')
+    .replace(/[,()'"\\*%;]/g, ' ')
+    .replace(/\s+/g, ' ')
+    .trim()
+    .slice(0, 80);
+}
+
+/**
+ * Computes a conservative lower-bound YYYY-MM-DD date string for PostgREST pushdown
+ * (`payload->>purchaseDate >= cutoff`) with a 2-day margin for site timezone offsets.
+ */
+export function buildOrderWindowCutoffDate(
+  dateWindow: SalesTimeWindow,
+  nowMs = Date.now()
+): string {
+  const daysBack =
+    dateWindow === 'TODAY'
+      ? 2
+      : dateWindow === 'YESTERDAY'
+      ? 3
+      : dateWindow === '7D'
+      ? 9
+      : 32;
+  return new Date(nowMs - daysBack * 86400000).toISOString().slice(0, 10);
+}
+
+function resolveRestrictedShopIds(
+  entityType: ErpEntityType,
+  roleCode?: string,
+  allowedShopIds?: string[]
+): { restricted: boolean; shopIds: string[] } {
+  if (!SHOP_SCOPED_ENTITIES.has(entityType)) {
+    return { restricted: false, shopIds: [] };
+  }
+  if (!roleCode || roleCode === 'TENANT_ADMIN') {
+    return { restricted: false, shopIds: [] };
+  }
+  const clean = Array.isArray(allowedShopIds)
+    ? Array.from(
+        new Set(
+          allowedShopIds
+            .filter((s): s is string => typeof s === 'string' && s.trim().length > 0)
+            .map((s) => s.trim())
+        )
+      )
+    : [];
+  if (clean.includes('ALL')) {
+    return { restricted: false, shopIds: [] };
+  }
+  return { restricted: true, shopIds: clean };
+}
+
+function buildCacheKey(
+  projectUrl: string,
+  entityType: ErpEntityType,
+  tenantId?: string,
+  options?: EntitySliceQueryOptions
+): string {
   const scope = !GLOBAL_ENTITY_TYPES.has(entityType) && tenantId ? tenantId : '__ALL__';
-  return `${projectUrl}|${entityType}|${scope}`;
+  const statusPart = options?.orderStatusEquals ? `|st=${options.orderStatusEquals}` : '';
+  const datePart = options?.purchaseDateGte ? `|pd>=${options.purchaseDateGte}` : '';
+  const shopsPart =
+    options?.allowedShopIds && options.allowedShopIds.length > 0
+      ? `|sh=${[...options.allowedShopIds].sort().join(',')}`
+      : '';
+  return `${projectUrl}|${entityType}|${scope}${statusPart}${datePart}${shopsPart}`;
 }
 
 export function invalidateBackendEntityCache(entityTypes?: ErpEntityType[], tenantId?: string): void {
+  directQueryCache.clear();
   if (!entityTypes || entityTypes.length === 0) {
     entitySliceCache.clear();
+    bootstrapCache.clear();
+    entityCountsCache.clear();
     return;
   }
   const typeSet = new Set(entityTypes);
@@ -456,6 +568,18 @@ export function invalidateBackendEntityCache(entityTypes?: ErpEntityType[], tena
       if (!tenantId || cachedScope === '__ALL__' || cachedScope === tenantId) {
         entitySliceCache.delete(key);
       }
+    }
+  }
+  for (const et of BOOTSTRAP_ENTITY_TYPES) {
+    if (typeSet.has(et)) {
+      bootstrapCache.clear();
+      break;
+    }
+  }
+  for (const key of Array.from(entityCountsCache.keys())) {
+    const [, cachedScope] = key.split('|');
+    if (!tenantId || cachedScope === '__ALL__' || cachedScope === tenantId) {
+      entityCountsCache.delete(key);
     }
   }
 }
@@ -469,7 +593,8 @@ export interface BackendEntityFetchResult {
 export async function fetchEntitySliceFromSupabase(
   config: SupabaseConnectionConfig,
   entityType: ErpEntityType,
-  tenantId?: string
+  tenantId?: string,
+  options?: EntitySliceQueryOptions
 ): Promise<BackendEntityFetchResult> {
   if (!isSupabaseConfigured(config)) {
     return {
@@ -479,7 +604,7 @@ export async function fetchEntitySliceFromSupabase(
     };
   }
 
-  const cacheKey = buildCacheKey(config.projectUrl, entityType, tenantId);
+  const cacheKey = buildCacheKey(config.projectUrl, entityType, tenantId, options);
   const cached = entitySliceCache.get(cacheKey);
   if (cached && Date.now() - cached.fetchedAtMs < SERVER_CACHE_TTL_MS) {
     return {
@@ -487,6 +612,11 @@ export async function fetchEntitySliceFromSupabase(
       message: 'OK',
       records: cached.records,
     };
+  }
+
+  const existingInFlight = inFlightSliceRequests.get(cacheKey);
+  if (existingInFlight) {
+    return existingInFlight;
   }
 
   const client = getDynamicSupabaseClient(config);
@@ -499,60 +629,386 @@ export async function fetchEntitySliceFromSupabase(
   }
 
   const DB_PAGE_SIZE = 1000;
-  const MAX_DB_PAGES = 150;
-  const records: unknown[] = [];
+  const MAX_DB_PAGES = Math.max(1, Math.min(150, options?.maxPages ?? 150));
 
-  try {
-    for (let page = 0; page < MAX_DB_PAGES; page++) {
-      const from = page * DB_PAGE_SIZE;
-      const to = from + DB_PAGE_SIZE - 1;
-      let query = client
-        .from('erp_domain_records')
-        .select('payload')
-        .eq('entity_type', entityType);
+  const loaderPromise = (async (): Promise<BackendEntityFetchResult> => {
+    const records: unknown[] = [];
+    try {
+      for (let page = 0; page < MAX_DB_PAGES; page++) {
+        const from = page * DB_PAGE_SIZE;
+        const to = from + DB_PAGE_SIZE - 1;
+        let query = client
+          .from('erp_domain_records')
+          .select('payload')
+          .eq('entity_type', entityType);
 
-      if (!GLOBAL_ENTITY_TYPES.has(entityType) && tenantId) {
-        query = query.eq('tenant_id', tenantId);
-      }
+        if (!GLOBAL_ENTITY_TYPES.has(entityType) && tenantId) {
+          query = query.eq('tenant_id', tenantId);
+        }
+        if (options?.orderStatusEquals) {
+          query = query.eq('payload->>orderStatus', options.orderStatusEquals);
+        }
+        if (options?.purchaseDateGte && /^\d{4}-\d{2}-\d{2}$/.test(options.purchaseDateGte)) {
+          query = query.gte('payload->>purchaseDate', options.purchaseDateGte);
+        }
+        if (options?.allowedShopIds && options.allowedShopIds.length > 0) {
+          query = query.in('payload->>shopId', options.allowedShopIds);
+        }
 
-      const { data: chunk, error } = await query
-        .order('record_id', { ascending: true })
-        .range(from, to);
+        const { data: chunk, error } = await query
+          .order('record_id', { ascending: true })
+          .range(from, to);
 
-      if (error) {
-        if (isMissingTableError(error)) {
+        if (error) {
+          if (isMissingTableError(error)) {
+            return {
+              status: 'SCHEMA_MISSING',
+              message:
+                'Supabase 实例已连接，但尚未创建 [erp_domain_records] 全量持久化表。请复制最新「Supabase RLS SQL」到 Supabase SQL Editor 中执行一次。',
+              records: [],
+            };
+          }
           return {
-            status: 'SCHEMA_MISSING',
-            message:
-              'Supabase 实例已连接，但尚未创建 [erp_domain_records] 全量持久化表。请复制最新「Supabase RLS SQL」到 Supabase SQL Editor 中执行一次。',
+            status: 'ERROR',
+            message: `读取 Supabase [${entityType}] 失败: ${error.message} (Code: ${error.code || 'UNKNOWN'})`,
             records: [],
           };
         }
-        return {
-          status: 'ERROR',
-          message: `读取 Supabase [${entityType}] 失败: ${error.message} (Code: ${error.code || 'UNKNOWN'})`,
-          records: [],
-        };
-      }
 
-      const rows = (chunk || []) as Array<{ payload: unknown }>;
-      for (const r of rows) {
-        if (r && r.payload && typeof r.payload === 'object') {
-          records.push(r.payload);
+        const rows = (chunk || []) as Array<{ payload: unknown }>;
+        for (const r of rows) {
+          if (r && r.payload && typeof r.payload === 'object') {
+            records.push(r.payload);
+          }
+        }
+        if (rows.length < DB_PAGE_SIZE) {
+          break;
         }
       }
-      if (rows.length < DB_PAGE_SIZE) {
-        break;
+
+      entitySliceCache.set(cacheKey, { records, fetchedAtMs: Date.now() });
+      return { status: 'LOADED', message: 'OK', records };
+    } catch (err: unknown) {
+      return {
+        status: 'ERROR',
+        message: `读取 Supabase [${entityType}] 异常: ${err instanceof Error ? err.message : String(err)}`,
+        records: [],
+      };
+    } finally {
+      inFlightSliceRequests.delete(cacheKey);
+    }
+  })();
+
+  inFlightSliceRequests.set(cacheKey, loaderPromise);
+  return loaderPromise;
+}
+
+/**
+ * True PostgreSQL-level paginated query for POST /api/erp/query.
+ * Pushes tenant_id, shop-scope, search (.or ILIKE with sanitized literal), filters,
+ * ordering, and .range(start, end) directly into PostgREST so ONLY the requested page
+ * (e.g. 20 rows instead of 50,000+ rows) is transferred from Supabase.
+ */
+export async function queryEntityDirectFromSupabase<T = unknown>(
+  config: SupabaseConnectionConfig,
+  input: Omit<PagedEntityQueryInput, 'exchangeRates' | 'nowDate'>
+): Promise<{ ok: boolean; message?: string } & PagedEntityQueryResult<T>> {
+  const pageSize = Math.max(5, Math.min(200, Math.floor(Number(input.pageSize) || 20)));
+  const requestedPage = Math.max(1, Math.floor(Number(input.page) || 1));
+  const tenantId = (input.tenantId || '').trim();
+  const filters = input.filters || {};
+  const cleanSearch = sanitizePostgrestSearchTerm(input.search || '');
+
+  if (!isSupabaseConfigured(config)) {
+    return {
+      ok: false,
+      entityType: input.entityType,
+      page: 1,
+      pageSize,
+      totalItems: 0,
+      totalPages: 1,
+      items: [],
+      message: '尚未配置平台 Supabase 数据库连接。',
+    };
+  }
+
+  const shopScope = resolveRestrictedShopIds(
+    input.entityType,
+    input.roleCode,
+    input.allowedShopIds
+  );
+  if (shopScope.restricted && shopScope.shopIds.length === 0) {
+    return {
+      ok: true,
+      entityType: input.entityType,
+      page: 1,
+      pageSize,
+      totalItems: 0,
+      totalPages: 1,
+      items: [],
+      summary:
+        input.entityType === 'orders'
+          ? { totalUnits: 0, revenueUsd: 0, excludedCanceledCount: 0, excludedReplacementCount: 0 }
+          : undefined,
+    };
+  }
+
+  // Bounded order time window (TODAY / YESTERDAY / LAST_7_DAYS / LAST_30_DAYS):
+  // Push down purchaseDate >= cutoff into PostgreSQL (tiny 2-32 day slice, cached 5m)
+  // and compute exact timezone-aware deduplicated summary via executePagedEntityQuery.
+  const dateWindow = filters.dateWindow || 'ALL';
+  if (input.entityType === 'orders' && dateWindow !== 'ALL') {
+    const cutoffDate = buildOrderWindowCutoffDate(dateWindow);
+    const [sliceRes, fxRes] = await Promise.all([
+      fetchEntitySliceFromSupabase(config, 'orders', tenantId || undefined, {
+        purchaseDateGte: cutoffDate,
+        allowedShopIds: shopScope.restricted ? shopScope.shopIds : undefined,
+      }),
+      fetchEntitySliceFromSupabase(config, 'exchangeRates', tenantId || undefined),
+    ]);
+    if (sliceRes.status !== 'LOADED') {
+      return {
+        ok: false,
+        entityType: 'orders',
+        page: 1,
+        pageSize,
+        totalItems: 0,
+        totalPages: 1,
+        items: [],
+        message: sliceRes.message,
+      };
+    }
+    const exchangeRates =
+      fxRes.status === 'LOADED' ? (fxRes.records as ExchangeRateItem[]) : undefined;
+    const paged = executePagedEntityQuery<T>(sliceRes.records, {
+      ...input,
+      page: requestedPage,
+      pageSize,
+      exchangeRates,
+    });
+    return { ok: true, ...paged };
+  }
+
+  // Short 60s response cache for identical direct-range queries
+  const directCacheKey = JSON.stringify([
+    config.projectUrl,
+    input.entityType,
+    tenantId,
+    shopScope.restricted ? shopScope.shopIds.sort() : 'ALL',
+    requestedPage,
+    pageSize,
+    cleanSearch,
+    filters,
+  ]);
+  const cachedDirect = directQueryCache.get(directCacheKey);
+  if (cachedDirect && Date.now() - cachedDirect.fetchedAtMs < DIRECT_QUERY_CACHE_TTL_MS) {
+    return cachedDirect.result as { ok: boolean; message?: string } & PagedEntityQueryResult<T>;
+  }
+
+  const client = getDynamicSupabaseClient(config);
+  if (!client) {
+    return {
+      ok: false,
+      entityType: input.entityType,
+      page: 1,
+      pageSize,
+      totalItems: 0,
+      totalPages: 1,
+      items: [],
+      message: 'Supabase 客户端初始化失败。',
+    };
+  }
+
+  try {
+    const buildFilteredQuery = () => {
+      let q = client
+        .from('erp_domain_records')
+        .select('payload', { count: 'exact' })
+        .eq('entity_type', input.entityType);
+
+      if (!GLOBAL_ENTITY_TYPES.has(input.entityType) && tenantId) {
+        q = q.eq('tenant_id', tenantId);
+      }
+
+      if (shopScope.restricted && shopScope.shopIds.length > 0) {
+        q = q.in('payload->>shopId', shopScope.shopIds);
+      }
+
+      // Entity-specific exact filters (allowlisted values only)
+      if (input.entityType === 'orders') {
+        if (
+          filters.channel === 'FBA' ||
+          filters.channel === 'FBM' ||
+          filters.channel === 'MCF'
+        ) {
+          q = q.eq('payload->>fulfillmentChannel', filters.channel);
+        }
+        if (filters.excludeCanceled === true) {
+          q = q.neq('payload->>orderStatus', 'CANCELED');
+        }
+        if (filters.excludeReplacement === true) {
+          q = q.neq('payload->>isReplacementOrder', 'true');
+        }
+      } else if (
+        (input.entityType === 'warehouseLedgers' || input.entityType === 'localSkus') &&
+        typeof filters.warehouseName === 'string' &&
+        filters.warehouseName &&
+        filters.warehouseName !== 'ALL'
+      ) {
+        q = q.eq('payload->>warehouseName', filters.warehouseName.trim());
+      } else if (
+        input.entityType === 'auditLogs' &&
+        typeof filters.scope === 'string' &&
+        filters.scope.trim()
+      ) {
+        q = q.eq('payload->>scope', filters.scope.trim());
+      }
+
+      // Sanitized PostgREST OR-ILIKE search across allowlisted JSONB fields
+      if (cleanSearch) {
+        const pattern = `*${cleanSearch}*`;
+        const searchFieldsByEntity: Partial<Record<ErpEntityType, string[]>> = {
+          orders: ['amazonOrderId', 'asin', 'msku', 'shopName'],
+          listings: ['asin', 'msku', 'title', 'localSkuCode', 'shopName'],
+          warehouseLedgers: ['sku', 'warehouseName', 'refOrderId', 'batchNo', 'remark'],
+          searchTerms: ['searchTerm', 'campaignName', 'adGroupName'],
+          purchaseOrders: ['poNumber', 'sku', 'supplierName', 'alibabaOrderId'],
+          fbaShipments: ['shipmentId', 'asin', 'msku', 'destinationFc'],
+          bomOrders: ['bomNo', 'targetAsin', 'targetMsku', 'warehouseName'],
+          localSkus: ['sku', 'productName', 'warehouseName'],
+          adCampaigns: ['campaignName', 'targetAsin', 'shopName'],
+          settlements: ['periodRange', 'shopName'],
+          auditLogs: ['actorName', 'action', 'target', 'detail'],
+        };
+        const fields = searchFieldsByEntity[input.entityType] || [];
+        if (fields.length > 0) {
+          q = q.or(fields.map((f) => `payload->>${f}.ilike.${pattern}`).join(','));
+        }
+      }
+
+      // Deterministic ordering per entity type
+      if (input.entityType === 'orders') {
+        q = q
+          .order('payload->>purchaseDate', { ascending: false })
+          .order('record_id', { ascending: false });
+      } else if (input.entityType === 'warehouseLedgers') {
+        q = q
+          .order('payload->>occurredAt', { ascending: false })
+          .order('record_id', { ascending: false });
+      } else if (
+        input.entityType === 'purchaseOrders' ||
+        input.entityType === 'fbaShipments' ||
+        input.entityType === 'bomOrders'
+      ) {
+        q = q
+          .order('payload->>createdAt', { ascending: false })
+          .order('record_id', { ascending: false });
+      } else if (input.entityType === 'auditLogs') {
+        q = q
+          .order('payload->>timestamp', { ascending: false })
+          .order('record_id', { ascending: false });
+      } else {
+        q = q.order('record_id', { ascending: true });
+      }
+
+      return q;
+    };
+
+    const startIndex = (requestedPage - 1) * pageSize;
+    const endIndex = startIndex + pageSize - 1;
+    const { data, count, error } = await buildFilteredQuery().range(startIndex, endIndex);
+
+    if (error) {
+      return {
+        ok: false,
+        entityType: input.entityType,
+        page: 1,
+        pageSize,
+        totalItems: 0,
+        totalPages: 1,
+        items: [],
+        message: `查询 Supabase [${input.entityType}] 失败: ${error.message}`,
+      };
+    }
+
+    const totalItems = typeof count === 'number' ? count : (data || []).length;
+    const totalPages = Math.max(1, Math.ceil(totalItems / pageSize));
+    let safePage = Math.min(requestedPage, totalPages);
+    let rawRows = (data || []) as Array<{ payload?: unknown }>;
+
+    // If requested page overshot totalPages after filter narrowed results, fetch final page once
+    if (requestedPage > totalPages && totalItems > 0) {
+      safePage = totalPages;
+      const fallbackStart = (safePage - 1) * pageSize;
+      const fallbackRes = await buildFilteredQuery().range(
+        fallbackStart,
+        fallbackStart + pageSize - 1
+      );
+      if (!fallbackRes.error && Array.isArray(fallbackRes.data)) {
+        rawRows = fallbackRes.data as Array<{ payload?: unknown }>;
       }
     }
 
-    entitySliceCache.set(cacheKey, { records, fetchedAtMs: Date.now() });
-    return { status: 'LOADED', message: 'OK', records };
+    const items = rawRows
+      .map((r) => r?.payload)
+      .filter((p): p is T => Boolean(p && typeof p === 'object'));
+
+    let summary: PagedEntityQuerySummary | undefined;
+    if (input.entityType === 'orders') {
+      const fxRes = await fetchEntitySliceFromSupabase(
+        config,
+        'exchangeRates',
+        tenantId || undefined
+      );
+      const exchangeRates =
+        fxRes.status === 'LOADED' ? (fxRes.records as ExchangeRateItem[]) : [];
+      let pageUnits = 0;
+      let pageRevenueUsd = 0;
+      for (const o of items as unknown as AmazonOrderItem[]) {
+        pageUnits += Math.max(1, Math.round(o.quantity || 1));
+        pageRevenueUsd += convertAmountToUsd(
+          o.orderAmountUsd,
+          o.currency,
+          o.marketplace,
+          exchangeRates
+        );
+      }
+      summary = {
+        totalUnits: pageUnits,
+        revenueUsd: Number(pageRevenueUsd.toFixed(2)),
+        excludedCanceledCount: 0,
+        excludedReplacementCount: 0,
+        isPageOnly: true,
+      };
+    }
+
+    const result: { ok: boolean; message?: string } & PagedEntityQueryResult<T> = {
+      ok: true,
+      entityType: input.entityType,
+      page: safePage,
+      pageSize,
+      totalItems,
+      totalPages,
+      items,
+      summary,
+    };
+
+    // Keep directQueryCache bounded in size
+    if (directQueryCache.size > 200) {
+      directQueryCache.clear();
+    }
+    directQueryCache.set(directCacheKey, { result, fetchedAtMs: Date.now() });
+    return result;
   } catch (err: unknown) {
     return {
-      status: 'ERROR',
-      message: `读取 Supabase [${entityType}] 异常: ${err instanceof Error ? err.message : String(err)}`,
-      records: [],
+      ok: false,
+      entityType: input.entityType,
+      page: 1,
+      pageSize,
+      totalItems: 0,
+      totalPages: 1,
+      items: [],
+      message: `查询 Supabase [${input.entityType}] 异常: ${err instanceof Error ? err.message : String(err)}`,
     };
   }
 }
@@ -561,6 +1017,13 @@ export async function fetchEntityCountsFromSupabase(
   config: SupabaseConnectionConfig,
   tenantId?: string
 ): Promise<Partial<Record<ErpEntityType, number>>> {
+  const scope = tenantId || '__ALL__';
+  const cacheKey = `${config.projectUrl}|${scope}`;
+  const cached = entityCountsCache.get(cacheKey);
+  if (cached && Date.now() - cached.fetchedAtMs < SERVER_CACHE_TTL_MS) {
+    return cached.counts;
+  }
+
   const client = getDynamicSupabaseClient(config);
   if (!client) return {};
 
@@ -600,6 +1063,7 @@ export async function fetchEntityCountsFromSupabase(
     })
   );
 
+  entityCountsCache.set(cacheKey, { counts, fetchedAtMs: Date.now() });
   return counts;
 }
 
@@ -618,6 +1082,11 @@ export async function fetchBootstrapFromSupabase(
       recordCount: 0,
       data: {},
     };
+  }
+
+  const cached = bootstrapCache.get(config.projectUrl);
+  if (cached && Date.now() - cached.fetchedAtMs < SERVER_CACHE_TTL_MS) {
+    return cached.result;
   }
 
   const client = getDynamicSupabaseClient(config);
@@ -686,12 +1155,14 @@ export async function fetchBootstrapFromSupabase(
       };
     }
 
-    return {
-      status: 'LOADED',
+    const result = {
+      status: 'LOADED' as DatabaseLoadStatus,
       message: `已连接后台实时数据库 (共 ${effectiveTotal.toLocaleString()} 条业务记录，按页面按需查询)`,
       recordCount: effectiveTotal,
       data: grouped,
     };
+    bootstrapCache.set(config.projectUrl, { result, fetchedAtMs: Date.now() });
+    return result;
   } catch (err: unknown) {
     return {
       status: 'ERROR',
@@ -704,8 +1175,8 @@ export async function fetchBootstrapFromSupabase(
 
 /**
  * Loads ONLY the entities required by a specific pageId from Supabase on the backend.
- * For overview / product_performance, trims orders to the page's active analysis window
- * so multi-year order archives stay in the backend database.
+ * Pushes down PostgREST JSONB filters (purchaseDate cutoff, orderStatus = PENDING,
+ * and non-admin allowedShopIds) directly into PostgreSQL to minimize database egress.
  */
 export async function fetchPageDataFromSupabase(params: {
   config: SupabaseConnectionConfig;
@@ -740,7 +1211,46 @@ export async function fetchPageDataFromSupabase(params: {
 
   await Promise.all(
     required.map(async (entityType) => {
-      const res = await fetchEntitySliceFromSupabase(params.config, entityType, params.tenantId);
+      const shopScope = resolveRestrictedShopIds(
+        entityType,
+        params.roleCode,
+        params.allowedShopIds
+      );
+      if (shopScope.restricted && shopScope.shopIds.length === 0) {
+        data[entityType] = [];
+        return;
+      }
+
+      const sliceOpts: EntitySliceQueryOptions = {};
+      if (shopScope.restricted && shopScope.shopIds.length > 0) {
+        sliceOpts.allowedShopIds = shopScope.shopIds;
+      }
+
+      // Push down page-specific order date/status filters directly into PostgreSQL!
+      if (entityType === 'orders') {
+        if (params.pageId === 'lingxing') {
+          sliceOpts.orderStatusEquals = 'PENDING';
+        } else if (params.pageId === 'overview') {
+          sliceOpts.purchaseDateGte = new Date(Date.now() - 70 * 86400000)
+            .toISOString()
+            .slice(0, 10);
+        } else if (params.pageId === 'product_performance') {
+          sliceOpts.purchaseDateGte = new Date(Date.now() - 100 * 86400000)
+            .toISOString()
+            .slice(0, 10);
+        } else if (params.pageId === 'finance') {
+          sliceOpts.purchaseDateGte = new Date(Date.now() - 90 * 86400000)
+            .toISOString()
+            .slice(0, 10);
+        }
+      }
+
+      const res = await fetchEntitySliceFromSupabase(
+        params.config,
+        entityType,
+        params.tenantId,
+        sliceOpts
+      );
       if (res.status !== 'LOADED') {
         finalStatus = res.status;
         finalMessage = res.message;
@@ -750,33 +1260,26 @@ export async function fetchPageDataFromSupabase(params: {
 
       let rows = res.records;
 
-      // Apply server-side shop-scope filtering for non-admin tenant roles
-      if (
-        entityType === 'orders' ||
-        entityType === 'listings' ||
-        entityType === 'adCampaigns' ||
-        entityType === 'settlements'
-      ) {
+      // Defense-in-depth shop-scope filtering on returned slice
+      if (SHOP_SCOPED_ENTITIES.has(entityType)) {
         rows = rows.filter((entry) =>
           entry && typeof entry === 'object'
-            ? passesShopScope(entry as Record<string, unknown>, params.roleCode, params.allowedShopIds)
+            ? passesShopScope(
+                entry as Record<string, unknown>,
+                params.roleCode,
+                params.allowedShopIds
+              )
             : false
         );
       }
 
-      // Page-specific slimming: never send unnecessary historical rows to browser
-      if (entityType === 'orders' && params.pageId === 'overview') {
-        const cutoff = new Date(Date.now() - 70 * 86400000).toISOString().slice(0, 10);
-        rows = (rows as AmazonOrderItem[]).filter(
-          (o) => !o.purchaseDate || o.purchaseDate.slice(0, 10) >= cutoff
-        );
-      } else if (entityType === 'orders' && params.pageId === 'product_performance') {
-        const cutoff = new Date(Date.now() - 100 * 86400000).toISOString().slice(0, 10);
+      // Defense-in-depth page-specific slimming
+      if (entityType === 'orders' && sliceOpts.purchaseDateGte) {
+        const cutoff = sliceOpts.purchaseDateGte;
         rows = (rows as AmazonOrderItem[]).filter(
           (o) => !o.purchaseDate || o.purchaseDate.slice(0, 10) >= cutoff
         );
       } else if (entityType === 'orders' && params.pageId === 'lingxing') {
-        // Lingxing sync view only needs PENDING orders for incremental status re-check
         rows = (rows as AmazonOrderItem[]).filter((o) => o.orderStatus === 'PENDING');
       }
 

@@ -659,11 +659,14 @@ export const AmazonOrdersAndListingsView: React.FC<AmazonOrdersAndListingsViewPr
               </div>
               <span className="text-xs font-mono tabular-nums text-slate-600 dark:text-slate-300">
                 {excludeCanceled ? '有效订单量' : '订单量'}{' '}
-                <strong className="text-slate-900 dark:text-white">{displayOrdersTotal.toLocaleString()}</strong> 单 · 总销量{' '}
-                <strong className="text-blue-600 dark:text-blue-400">{displayOrderUnits.toLocaleString()}</strong> 件 · 折 USD{' '}
+                <strong className="text-slate-900 dark:text-white">{displayOrdersTotal.toLocaleString()}</strong> 单 ·{' '}
+                {serverOrderRes?.summary?.isPageOnly ? '当前页销量' : '总销量'}{' '}
+                <strong className="text-blue-600 dark:text-blue-400">{displayOrderUnits.toLocaleString()}</strong> 件 ·{' '}
+                {serverOrderRes?.summary?.isPageOnly ? '当前页折 USD' : '折 USD'}{' '}
                 <strong className="text-slate-900 dark:text-white">
                   ${displayOrderRevenueUsd.toLocaleString(undefined, { minimumFractionDigits: 2, maximumFractionDigits: 2 })}
                 </strong>
+                {serverOrderRes?.summary?.isPageOnly ? ' (省流分页 · 切时间窗查全区间汇总)' : ''}
                 {displayExcludedCanceled > 0 ? ` · 取消 ${displayExcludedCanceled}` : ''}
                 {displayExcludedReplacement > 0 ? ` · 换货 ${displayExcludedReplacement}` : ''}
               </span>

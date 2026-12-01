@@ -6,8 +6,10 @@ import {
   SupabaseConnectionConfig,
 } from './supabaseClient';
 import {
+  ErpDatabaseSnapshot,
   ErpEntityType,
-  loadErpDatabaseSnapshot,
+  LightweightTenantSyncContext,
+  loadLightweightSyncContext,
   persistLingxingSyncedEntities,
 } from './erpDatabaseService';
 import {
@@ -123,6 +125,44 @@ interface PersistedSchedulerRecord {
 const SCHEDULER_ENTITY_TYPE = 'schedulerState';
 const SCHEDULER_RECORD_ID = 'lingxing_auto_sync';
 const DEFAULT_CLOUDFLARE_CRON = '*/15 * * * *';
+export const DEFAULT_SCHEDULER_INTERVAL_MINUTES = 60;
+export const SLOW_DOMAIN_REFRESH_MS = 6 * 60 * 60 * 1000; // 6 hours for slow-changing reference domains
+const SCHEDULER_HYDRATE_CACHE_TTL_MS = 60_000;
+
+/**
+ * Slow-changing or heavy reference domains that do NOT need full re-fetch & full upsert
+ * on every routine incremental tick. In INCREMENTAL mode, these domains are skipped if their
+ * watermark is fresher than SLOW_DOMAIN_REFRESH_MS (6h), cutting Supabase writes & egress dramatically.
+ */
+export const SLOW_SYNC_DOMAINS: ReadonlySet<LingxingSyncDomain> = new Set([
+  'EXCHANGE_RATES',
+  'SHOPS',
+  'SUPPLIERS',
+  'LOCAL_SKUS',
+  'PURCHASE_ORDERS',
+  'BOM_ORDERS',
+  'SEARCH_TERMS',
+  'SETTLEMENTS',
+  'PROFIT_SUMMARY',
+]);
+
+export function shouldSkipSlowDomainInIncrementalRun(
+  domain: LingxingSyncDomain,
+  syncMode: LingxingSyncMode,
+  watermark: LingxingDomainWatermark | null | undefined,
+  nowMs = Date.now(),
+  minRefreshMs = SLOW_DOMAIN_REFRESH_MS
+): boolean {
+  if (syncMode !== 'INCREMENTAL') return false;
+  if (!SLOW_SYNC_DOMAINS.has(domain)) return false;
+  if (!watermark?.lastSyncedAt) return false;
+  const isoLike = watermark.lastSyncedAt.includes('T')
+    ? watermark.lastSyncedAt
+    : watermark.lastSyncedAt.replace(' ', 'T') + 'Z';
+  const lastMs = Date.parse(isoLike);
+  if (!Number.isFinite(lastMs)) return false;
+  return nowMs - lastMs < minRefreshMs;
+}
 
 interface SchedulerInternalState {
   enabled: boolean;
@@ -144,13 +184,15 @@ interface SchedulerInternalState {
   runCount: number;
   lastCounts: LingxingSchedulerCounts | null;
   lastDomainStats: LingxingDomainSyncStat[];
+  lastHydratedAtMs: number;
+  lastHydratedUrl: string | null;
 }
 
 const state: SchedulerInternalState = {
   enabled: false,
   runtimeMode: 'NODE_INTERVAL',
   cronSchedule: null,
-  intervalMinutes: 15,
+  intervalMinutes: DEFAULT_SCHEDULER_INTERVAL_MINUTES,
   orderSyncDays: DEFAULT_ORDER_SYNC_DAYS,
   syncMode: 'INCREMENTAL',
   orderLookbackDays: DEFAULT_ORDER_INCREMENTAL_LOOKBACK_DAYS,
@@ -166,6 +208,8 @@ const state: SchedulerInternalState = {
   runCount: 0,
   lastCounts: null,
   lastDomainStats: [],
+  lastHydratedAtMs: 0,
+  lastHydratedUrl: null,
 };
 
 function isSafeHttpsUrl(rawUrl: string): boolean {
@@ -261,10 +305,16 @@ async function callUpstreamLingxingMcp(params: {
   return { data: parsed, sessionId: nextSid };
 }
 
+function isLightweightContext(
+  ctx: ErpDatabaseSnapshot | LightweightTenantSyncContext | null
+): ctx is LightweightTenantSyncContext {
+  return Boolean(ctx && 'existingDomainCounts' in ctx && 'pendingOrders' in ctx);
+}
+
 export async function syncSingleTenantFromLingxing(
   supabaseConfig: SupabaseConnectionConfig,
   tenant: Tenant,
-  snapshot: Awaited<ReturnType<typeof loadErpDatabaseSnapshot>>['snapshot'] | null,
+  syncContext: ErpDatabaseSnapshot | LightweightTenantSyncContext | null,
   clearDemoFixtures = true,
   orderSyncDays = state.orderSyncDays,
   syncMode: LingxingSyncMode = state.syncMode,
@@ -394,32 +444,58 @@ export async function syncSingleTenantFromLingxing(
     }
   };
 
+  const skipFxDiscovery = shouldSkipSlowDomainInIncrementalRun(
+    'EXCHANGE_RATES',
+    syncMode,
+    tenant.lingxingSyncWatermarks?.EXCHANGE_RATES
+  );
+  const skipProfitDiscovery = shouldSkipSlowDomainInIncrementalRun(
+    'PROFIT_SUMMARY',
+    syncMode,
+    tenant.lingxingSyncWatermarks?.PROFIT_SUMMARY
+  );
+
   let fxTool: DiscoveredMcpTool | null = null;
   let profitTool: DiscoveredMcpTool | null = null;
-  try {
-    fxTool = await discoverOpenMcpToolByKeywords({
-      keywords: ['汇率', '币种汇率', 'currency'],
-      domain: 'EXCHANGE_RATES',
-      includeRegex: /汇率|币种|币别|currency|exchange.?rate/i,
-      excludeRegex: /修改|更新|编辑|update|edit|set/i,
-      callMetaTool: callOpenMcpMetaTool,
-    });
-  } catch {
-    fxTool = null;
+  if (!skipFxDiscovery) {
+    try {
+      fxTool = await discoverOpenMcpToolByKeywords({
+        keywords: ['汇率', '币种汇率', 'currency'],
+        domain: 'EXCHANGE_RATES',
+        includeRegex: /汇率|币种|币别|currency|exchange.?rate/i,
+        excludeRegex: /修改|更新|编辑|update|edit|set/i,
+        callMetaTool: callOpenMcpMetaTool,
+      });
+    } catch {
+      fxTool = null;
+    }
   }
-  try {
-    profitTool = await discoverOpenMcpToolByKeywords({
-      keywords: ['利润统计', '结算毛利润', '店铺利润'],
-      domain: 'PROFIT_SUMMARY',
-      includeRegex: /利润|profit/i,
-      excludeRegex: /重算|修改|删除|recalc|edit|update/i,
-      callMetaTool: callOpenMcpMetaTool,
-    });
-  } catch {
-    profitTool = null;
+  if (!skipProfitDiscovery) {
+    try {
+      profitTool = await discoverOpenMcpToolByKeywords({
+        keywords: ['利润统计', '结算毛利润', '店铺利润'],
+        domain: 'PROFIT_SUMMARY',
+        includeRegex: /利润|profit/i,
+        excludeRegex: /重算|修改|删除|recalc|edit|update/i,
+        callMetaTool: callOpenMcpMetaTool,
+      });
+    } catch {
+      profitTool = null;
+    }
   }
 
   // 3. Sequentially execute FX tool first (so live rates are available), then 12 core read tools, then Profit Summary
+  const lightCtx = isLightweightContext(syncContext) ? syncContext : null;
+  const fullSnapshot = !lightCtx ? (syncContext as ErpDatabaseSnapshot | null) : null;
+
+  // Keep reference shops & exchangeRates in memory for normalization even when slow domains are skipped
+  const referenceShops: AmazonShop[] = lightCtx
+    ? lightCtx.shops
+    : (fullSnapshot?.shops || []).filter((s) => s.tenantId === tenant.id);
+  const referenceExchangeRates: ExchangeRateItem[] = lightCtx
+    ? lightCtx.exchangeRates
+    : (fullSnapshot?.exchangeRates || []).filter((r) => r.tenantId === tenant.id);
+
   let shops: AmazonShop[] = [];
   let localSkus: LocalMaterialSku[] = [];
   let listings: AmazonListingItem[] = [];
@@ -441,13 +517,26 @@ export async function syncSingleTenantFromLingxing(
     ...(tenant.lingxingSyncWatermarks || {}),
   };
   const syncRunAtStr = new Date().toISOString().replace('T', ' ').slice(0, 19);
-  const existingTenantOrders = (snapshot?.orders || []).filter((o) => o.tenantId === tenant.id);
-  const existingDomainCounts: Partial<Record<LingxingSyncDomain, number>> = {
-    ORDERS: existingTenantOrders.length,
-    WAREHOUSE_LEDGERS: (snapshot?.warehouseLedgers || []).filter((x) => x.tenantId === tenant.id).length,
-    FBA_SHIPMENTS: (snapshot?.fbaShipments || []).filter((x) => x.tenantId === tenant.id).length,
-    BOM_ORDERS: (snapshot?.bomOrders || []).filter((x) => x.tenantId === tenant.id).length,
-  };
+  const existingTenantOrders: AmazonOrderItem[] = lightCtx
+    ? lightCtx.pendingOrders
+    : (fullSnapshot?.orders || []).filter((o) => o.tenantId === tenant.id);
+  const existingDomainCounts: Partial<Record<LingxingSyncDomain, number>> = lightCtx
+    ? {
+        ORDERS: lightCtx.existingDomainCounts.orders,
+        WAREHOUSE_LEDGERS: lightCtx.existingDomainCounts.warehouseLedgers,
+        FBA_SHIPMENTS: lightCtx.existingDomainCounts.fbaShipments,
+        BOM_ORDERS: lightCtx.existingDomainCounts.bomOrders,
+      }
+    : {
+        ORDERS: existingTenantOrders.length,
+        WAREHOUSE_LEDGERS: (fullSnapshot?.warehouseLedgers || []).filter(
+          (x) => x.tenantId === tenant.id
+        ).length,
+        FBA_SHIPMENTS: (fullSnapshot?.fbaShipments || []).filter(
+          (x) => x.tenantId === tenant.id
+        ).length,
+        BOM_ORDERS: (fullSnapshot?.bomOrders || []).filter((x) => x.tenantId === tenant.id).length,
+      };
   let orderWindowStartDate: string | undefined;
   const toolsToRun: DiscoveredMcpTool[] = [
     ...(fxTool ? [fxTool] : []),
@@ -459,6 +548,26 @@ export async function syncSingleTenantFromLingxing(
     if ((tool.domain === 'ADS' || tool.domain === 'SEARCH_TERMS') && adProfileIds.length === 0) {
       continue;
     }
+    if (
+      shouldSkipSlowDomainInIncrementalRun(
+        tool.domain,
+        syncMode,
+        tenant.lingxingSyncWatermarks?.[tool.domain]
+      )
+    ) {
+      domainStats.push({
+        domain: tool.domain,
+        toolName: tool.name,
+        pagesFetched: 0,
+        fetchedCount: 0,
+        upstreamTotal: null,
+        complete: true,
+        windowLabel: '省流跳过(6h内已同步)',
+      });
+      continue;
+    }
+    const activeShopsForArgs = shops.length > 0 ? shops : referenceShops;
+    const activeFxForNorm = exchangeRates.length > 0 ? exchangeRates : referenceExchangeRates;
     try {
       const plan = resolveIncrementalSyncPlan({
         tool,
@@ -475,7 +584,7 @@ export async function syncSingleTenantFromLingxing(
       }
 
       const baseArgs = {
-        ...buildDefaultArgsForTool(tool, shops, adProfileIds),
+        ...buildDefaultArgsForTool(tool, activeShopsForArgs, adProfileIds),
         ...plan.argsPatch,
       };
       const fetchPageFn = async (pageArgs: Record<string, unknown>) => {
@@ -558,9 +667,9 @@ export async function syncSingleTenantFromLingxing(
         tool.domain,
         combinedRecords,
         tenant.id,
-        shops,
+        activeShopsForArgs,
         listings,
-        exchangeRates
+        activeFxForNorm
       );
 
       const totalPages = paged.pagesFetched + extraPagesFetched;
@@ -628,9 +737,9 @@ export async function syncSingleTenantFromLingxing(
     });
   }
 
-  // Collect all leftover virtual/demo fixture records for this tenant across ALL business tables
+  // Collect all leftover virtual/demo fixture records only when an explicit full snapshot was passed
   const deleteDemoRecordIds: Array<{ entityType: ErpEntityType; recordId: string }> = [];
-  if (clearDemoFixtures && snapshot) {
+  if (clearDemoFixtures && fullSnapshot) {
     const collectDemo = (
       entityType: ErpEntityType,
       items: Array<{
@@ -650,26 +759,28 @@ export async function syncSingleTenantFromLingxing(
         }
       }
     };
-    collectDemo('shops', snapshot.shops);
-    collectDemo('localSkus', snapshot.localSkus);
-    collectDemo('listings', snapshot.listings);
-    collectDemo('orders', snapshot.orders);
-    collectDemo('suppliers', snapshot.suppliers);
-    collectDemo('purchaseOrders', snapshot.purchaseOrders);
-    collectDemo('bomOrders', snapshot.bomOrders);
-    collectDemo('warehouseLedgers', snapshot.warehouseLedgers);
-    collectDemo('fbaShipments', snapshot.fbaShipments);
-    collectDemo('adCampaigns', snapshot.adCampaigns);
-    collectDemo('searchTerms', snapshot.searchTerms);
-    collectDemo('settlements', snapshot.settlements);
-    collectDemo('extraExpenses', snapshot.extraExpenses);
+    collectDemo('shops', fullSnapshot.shops);
+    collectDemo('localSkus', fullSnapshot.localSkus);
+    collectDemo('listings', fullSnapshot.listings);
+    collectDemo('orders', fullSnapshot.orders);
+    collectDemo('suppliers', fullSnapshot.suppliers);
+    collectDemo('purchaseOrders', fullSnapshot.purchaseOrders);
+    collectDemo('bomOrders', fullSnapshot.bomOrders);
+    collectDemo('warehouseLedgers', fullSnapshot.warehouseLedgers);
+    collectDemo('fbaShipments', fullSnapshot.fbaShipments);
+    collectDemo('adCampaigns', fullSnapshot.adCampaigns);
+    collectDemo('searchTerms', fullSnapshot.searchTerms);
+    collectDemo('settlements', fullSnapshot.settlements);
+    collectDemo('extraExpenses', fullSnapshot.extraExpenses);
   }
 
   // Repair any tenant teamMembers whose allowedShopIds still reference deleted demo shop IDs
-  const realShopIds = shops.map((s) => s.id);
+  const effectiveShops = shops.length > 0 ? shops : referenceShops;
+  const realShopIds = effectiveShops.map((s) => s.id);
+  const existingMembers = lightCtx ? lightCtx.teamMembers : fullSnapshot?.teamMembers || [];
   const updatedTeamMembers: RbacTeamMember[] = [];
-  if (snapshot && realShopIds.length > 0) {
-    for (const m of snapshot.teamMembers) {
+  if (existingMembers.length > 0 && realShopIds.length > 0) {
+    for (const m of existingMembers) {
       if (m.tenantId !== tenant.id) continue;
       if (m.allowedShopIds.some((sid) => /^shop-(us|de|uk|jp)-0\d$/.test(sid))) {
         updatedTeamMembers.push({
@@ -686,7 +797,7 @@ export async function syncSingleTenantFromLingxing(
     lastLingxingSyncAt: nowStr,
     lingxingSyncWatermarks: nextWatermarks,
     lingxingConnectionStatus: 'CONNECTED',
-    usedShopsCount: shops.length || tenant.usedShopsCount,
+    usedShopsCount: effectiveShops.length || tenant.usedShopsCount,
     usedSkusCount: Math.max(listings.length, localSkus.length) || tenant.usedSkusCount,
   };
 
@@ -706,8 +817,16 @@ export async function syncSingleTenantFromLingxing(
     EXCHANGE_RATES: 'exchangeRates',
     PROFIT_SUMMARY: 'profitSummaries',
   };
+  // In INCREMENTAL mode, only prune ORDERS (bounded by orderWindowStartDate via PostgREST pushdown)
+  // to avoid scanning all existing IDs across 10+ tables every scheduled tick.
   const pruneStaleDomains: ErpEntityType[] = domainStats
-    .filter((st) => st.complete && st.fetchedCount > 0 && !preservedIncrementalDomains.has(st.domain))
+    .filter(
+      (st) =>
+        st.complete &&
+        st.fetchedCount > 0 &&
+        !preservedIncrementalDomains.has(st.domain) &&
+        (syncMode === 'FULL' || st.domain === 'ORDERS')
+    )
     .map((st) => DOMAIN_TO_ENTITY[st.domain])
     .filter((et): et is ErpEntityType => Boolean(et));
 
@@ -778,12 +897,16 @@ export async function runLingxingScheduledSyncOnce(
   state.lastError = null;
 
   try {
-    const snap = await loadErpDatabaseSnapshot(state.supabaseConfig);
-    if (snap.status !== 'LOADED' || !snap.snapshot) {
-      throw new Error(snap.message || '读取 Supabase 租户列表失败');
+    // Egress-safe: load ONLY tenant metadata, head:true domain counts, PENDING orders, and tiny reference tables
+    const lightCtxRes = await loadLightweightSyncContext(
+      state.supabaseConfig,
+      state.targetTenantId
+    );
+    if (lightCtxRes.status !== 'LOADED') {
+      throw new Error(lightCtxRes.message || '读取 Supabase 租户列表失败');
     }
 
-    const candidates = snap.snapshot.tenants.filter((t) => {
+    const candidates = lightCtxRes.tenants.filter((t) => {
       if (state.targetTenantId && t.id !== state.targetTenantId) return false;
       return Boolean(t.lingxingMcpUrl && t.lingxingMcpUrl.trim().startsWith('https://'));
     });
@@ -833,8 +956,8 @@ export async function runLingxingScheduledSyncOnce(
       const res = await syncSingleTenantFromLingxing(
         state.supabaseConfig,
         tenant,
-        snap.snapshot,
-        true,
+        lightCtxRes.tenantContexts[tenant.id] || null,
+        false,
         effectiveOrderDays,
         effectiveSyncMode,
         state.orderLookbackDays
@@ -1036,6 +1159,7 @@ export async function hydrateLingxingSchedulerFromDatabase(
     defaultEnabled?: boolean;
     skipIntervalTimer?: boolean;
     cronSchedule?: string | null;
+    forceRefresh?: boolean;
   }
 ): Promise<LingxingSchedulerStatus> {
   const skipIntervalTimer = Boolean(defaults?.skipIntervalTimer);
@@ -1057,8 +1181,18 @@ export async function hydrateLingxingSchedulerFromDatabase(
     };
   }
 
+  if (
+    !defaults?.forceRefresh &&
+    state.lastHydratedUrl === cleanUrl &&
+    Date.now() - state.lastHydratedAtMs < SCHEDULER_HYDRATE_CACHE_TTL_MS
+  ) {
+    return getLingxingSchedulerStatus();
+  }
+
   const client = getDynamicSupabaseClient(state.supabaseConfig || config);
   if (client) {
+    state.lastHydratedAtMs = Date.now();
+    state.lastHydratedUrl = cleanUrl;
     try {
       const { data, error } = await client
         .from('erp_domain_records')
@@ -1137,7 +1271,8 @@ export function bootstrapLingxingSchedulerFromEnv(): void {
   const env = typeof process !== 'undefined' && process.env ? process.env : {};
   const url = env.SUPABASE_URL || env.VITE_SUPABASE_URL || '';
   const key = env.SUPABASE_ANON_KEY || env.VITE_SUPABASE_ANON_KEY || '';
-  const interval = Number(env.LINGXING_SYNC_INTERVAL_MINUTES) || 15;
+  const interval =
+    Number(env.LINGXING_SYNC_INTERVAL_MINUTES) || DEFAULT_SCHEDULER_INTERVAL_MINUTES;
   const orderDays = Number(env.LINGXING_ORDER_SYNC_DAYS) || DEFAULT_ORDER_SYNC_DAYS;
   if (url && key) {
     configureLingxingScheduler({
@@ -1199,7 +1334,7 @@ export function resetLingxingSchedulerStateForTest(): void {
   state.enabled = false;
   state.runtimeMode = 'NODE_INTERVAL';
   state.cronSchedule = null;
-  state.intervalMinutes = 15;
+  state.intervalMinutes = DEFAULT_SCHEDULER_INTERVAL_MINUTES;
   state.orderSyncDays = DEFAULT_ORDER_SYNC_DAYS;
   state.syncMode = 'INCREMENTAL';
   state.orderLookbackDays = DEFAULT_ORDER_INCREMENTAL_LOOKBACK_DAYS;
@@ -1214,4 +1349,6 @@ export function resetLingxingSchedulerStateForTest(): void {
   state.runCount = 0;
   state.lastCounts = null;
   state.lastDomainStats = [];
+  state.lastHydratedAtMs = 0;
+  state.lastHydratedUrl = null;
 }

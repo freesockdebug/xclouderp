@@ -15,11 +15,10 @@ import { normalizeSupabaseProjectUrl } from './src/services/supabaseClient';
 import {
   ALLOWED_QUERY_ENTITIES,
   PAGE_ENTITY_REQUIREMENTS,
-  executePagedEntityQuery,
   fetchBootstrapFromSupabase,
-  fetchEntitySliceFromSupabase,
   fetchPageDataFromSupabase,
   invalidateBackendEntityCache,
+  queryEntityDirectFromSupabase,
 } from './src/services/backendDataEngine';
 import {
   authenticateCredentials,
@@ -33,7 +32,6 @@ import {
   type AuthSessionUser,
 } from './src/services/authService';
 import type { ErpEntityType } from './src/services/erpDatabaseService';
-import type { ExchangeRateItem } from './src/types/erp';
 
 dotenv.config();
 
@@ -1083,30 +1081,7 @@ async function startServer() {
         : typeof tenantId === 'string'
         ? tenantId.trim()
         : undefined;
-    const sliceRes = await fetchEntitySliceFromSupabase(config, cleanEntity, cleanTenantId);
-    if (sliceRes.status !== 'LOADED') {
-      return res.status(200).json({
-        ok: false,
-        entityType: cleanEntity,
-        page: 1,
-        pageSize: Number(pageSize) || 20,
-        totalItems: 0,
-        totalPages: 1,
-        items: [],
-        message: sliceRes.message,
-        latencyMs: Date.now() - startTime,
-      });
-    }
-
-    let exchangeRates: ExchangeRateItem[] | undefined;
-    if (cleanEntity === 'orders') {
-      const fxRes = await fetchEntitySliceFromSupabase(config, 'exchangeRates', cleanTenantId);
-      if (fxRes.status === 'LOADED') {
-        exchangeRates = fxRes.records as ExchangeRateItem[];
-      }
-    }
-
-    const paged = executePagedEntityQuery(sliceRes.records, {
+    const paged = await queryEntityDirectFromSupabase(config, {
       entityType: cleanEntity,
       tenantId: cleanTenantId,
       roleCode: typeof roleCode === 'string' ? roleCode.trim() : undefined,
@@ -1117,11 +1092,9 @@ async function startServer() {
       pageSize: Number(pageSize) || 20,
       search: typeof search === 'string' ? search : '',
       filters: filters && typeof filters === 'object' ? filters : {},
-      exchangeRates,
     });
 
     return res.status(200).json({
-      ok: true,
       ...paged,
       latencyMs: Date.now() - startTime,
     });

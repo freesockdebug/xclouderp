@@ -903,6 +903,8 @@ export async function persistLingxingSyncedEntities(
 
     // Prune stale lx-* records for domains that completed a full paginated sync
     // (preserves non-lx-* user-created local records such as manual MCF orders or draft POs)
+    // Egress-safe: ALWAYS select record_id only (never download full JSON payloads) and push
+    // orderWindowStart directly into PostgreSQL via payload->>purchaseDate.
     const pruneDomains = params.pruneStaleDomains || [];
     const orderWindowStart = (params.orderWindowStartDate || '').trim().slice(0, 10);
     for (const entityType of pruneDomains) {
@@ -915,28 +917,22 @@ export async function persistLingxingSyncedEntities(
       for (let p = 0; p < 150; p++) {
         const from = p * PAGE;
         const to = from + PAGE - 1;
-        const { data: existingRows, error: fetchErr } = await client
+        let pruneQuery = client
           .from('erp_domain_records')
-          .select(useOrderWindowGuard ? 'record_id, payload' : 'record_id')
+          .select('record_id')
           .eq('tenant_id', params.tenant.id)
           .eq('entity_type', entityType)
-          .like('record_id', 'lx-%')
+          .like('record_id', 'lx-%');
+        if (useOrderWindowGuard) {
+          pruneQuery = pruneQuery.gte('payload->>purchaseDate', orderWindowStart);
+        }
+        const { data: existingRows, error: fetchErr } = await pruneQuery
           .order('record_id', { ascending: true })
           .range(from, to);
         if (fetchErr || !Array.isArray(existingRows)) break;
-        for (const row of existingRows as Array<{ record_id?: string; payload?: { purchaseDate?: string } }>) {
+        for (const row of existingRows as Array<{ record_id?: string }>) {
           const rid = typeof row.record_id === 'string' ? row.record_id : '';
           if (!rid || freshIds.has(rid)) continue;
-          if (useOrderWindowGuard) {
-            const pDate =
-              typeof row.payload?.purchaseDate === 'string'
-                ? row.payload.purchaseDate.slice(0, 10)
-                : '';
-            // Preserve valid historical orders older than the currently synced window
-            if (/^\d{4}-\d{2}-\d{2}$/.test(pDate) && pDate < orderWindowStart) {
-              continue;
-            }
-          }
           staleIds.push(rid);
         }
         if (existingRows.length < PAGE) break;
@@ -991,4 +987,206 @@ export async function persistLingxingSyncedEntities(
     };
   }
 }
+
+export interface LightweightTenantSyncContext {
+  tenantId: string;
+  pendingOrders: AmazonOrderItem[];
+  teamMembers: RbacTeamMember[];
+  shops: AmazonShop[];
+  exchangeRates: ExchangeRateItem[];
+  existingDomainCounts: {
+    orders: number;
+    warehouseLedgers: number;
+    fbaShipments: number;
+    bomOrders: number;
+  };
+}
+
+/**
+ * Egress-safe context loader for background/cron Lingxing sync.
+ * Instead of downloading all 26 tables (tens of MB per run), queries ONLY:
+ * 1) tenant records (+ sys_tenants merge)
+ * 2) head:true exact counts for 4 incremental-capable domains (0 row payload bytes)
+ * 3) PENDING orders only via PostgREST JSONB filter (payload->>orderStatus = 'PENDING')
+ * 4) tiny reference tables: tenant shops, exchangeRates, and teamMembers (~5–20 KB total)
+ */
+export async function loadLightweightSyncContext(
+  config: SupabaseConnectionConfig,
+  targetTenantId?: string | null
+): Promise<{
+  status: DatabaseLoadStatus;
+  message: string;
+  tenants: Tenant[];
+  tenantContexts: Record<string, LightweightTenantSyncContext>;
+}> {
+  if (!isSupabaseConfigured(config)) {
+    return {
+      status: 'UNCONFIGURED',
+      message: '尚未配置平台 Supabase 数据库连接',
+      tenants: [],
+      tenantContexts: {},
+    };
+  }
+
+  const client = getDynamicSupabaseClient(config);
+  if (!client) {
+    return {
+      status: 'UNCONFIGURED',
+      message: 'Supabase 客户端初始化失败',
+      tenants: [],
+      tenantContexts: {},
+    };
+  }
+
+  try {
+    let tenantQuery = client
+      .from('erp_domain_records')
+      .select('payload')
+      .eq('entity_type', 'tenants');
+    if (targetTenantId) {
+      tenantQuery = tenantQuery.eq('record_id', targetTenantId);
+    }
+
+    const { data: tenantRows, error: tenantErr } = await tenantQuery.range(0, 999);
+    if (tenantErr) {
+      return {
+        status: isMissingTableError(tenantErr) ? 'SCHEMA_MISSING' : 'ERROR',
+        message: `读取租户配置失败: ${tenantErr.message}`,
+        tenants: [],
+        tenantContexts: {},
+      };
+    }
+
+    const tenants: Tenant[] = ((tenantRows || []) as Array<{ payload?: unknown }>)
+      .map((r) => r.payload)
+      .filter((p): p is Tenant => Boolean(p && typeof p === 'object' && 'id' in p));
+
+    // Merge canonical subscription fields from sys_tenants if present
+    const { data: sysRows } = await client.from('sys_tenants').select('*').limit(500);
+    if (Array.isArray(sysRows) && sysRows.length > 0 && tenants.length > 0) {
+      const sysByCode = new Map(
+        (sysRows as Array<Record<string, unknown>>).map((r) => [String(r.tenant_code || ''), r])
+      );
+      for (let i = 0; i < tenants.length; i++) {
+        const t = tenants[i];
+        const sys = sysByCode.get(t.tenantCode);
+        if (sys) {
+          tenants[i] = {
+            ...t,
+            subscriptionStatus:
+              (sys.subscription_status as Tenant['subscriptionStatus']) || t.subscriptionStatus,
+            lingxingMcpUrl:
+              (typeof sys.lingxing_mcp_url === 'string' && sys.lingxing_mcp_url) || t.lingxingMcpUrl,
+            lingxingMcpKey:
+              (typeof sys.lingxing_mcp_key === 'string' && sys.lingxing_mcp_key) || t.lingxingMcpKey,
+          };
+        }
+      }
+    }
+
+    const candidates = tenants.filter(
+      (t) => Boolean(t.lingxingMcpUrl && t.lingxingMcpUrl.trim().startsWith('https://'))
+    );
+    const tenantContexts: Record<string, LightweightTenantSyncContext> = {};
+
+    await Promise.all(
+      candidates.map(async (tenant) => {
+        const countDomain = async (entityType: ErpEntityType): Promise<number> => {
+          const { count } = await client
+            .from('erp_domain_records')
+            .select('record_id', { count: 'exact', head: true })
+            .eq('entity_type', entityType)
+            .eq('tenant_id', tenant.id);
+          return typeof count === 'number' ? count : 0;
+        };
+
+        const [
+          ordersCount,
+          ledgersCount,
+          fbaCount,
+          bomCount,
+          pendingRes,
+          membersRes,
+          shopsRes,
+          fxRes,
+        ] = await Promise.all([
+          countDomain('orders'),
+          countDomain('warehouseLedgers'),
+          countDomain('fbaShipments'),
+          countDomain('bomOrders'),
+          client
+            .from('erp_domain_records')
+            .select('payload')
+            .eq('entity_type', 'orders')
+            .eq('tenant_id', tenant.id)
+            .eq('payload->>orderStatus', 'PENDING')
+            .range(0, 999),
+          client
+            .from('erp_domain_records')
+            .select('payload')
+            .eq('entity_type', 'teamMembers')
+            .eq('tenant_id', tenant.id)
+            .range(0, 200),
+          client
+            .from('erp_domain_records')
+            .select('payload')
+            .eq('entity_type', 'shops')
+            .eq('tenant_id', tenant.id)
+            .range(0, 200),
+          client
+            .from('erp_domain_records')
+            .select('payload')
+            .eq('entity_type', 'exchangeRates')
+            .eq('tenant_id', tenant.id)
+            .range(0, 100),
+        ]);
+
+        const pendingOrders = ((pendingRes.data || []) as Array<{ payload?: unknown }>)
+          .map((r) => r.payload)
+          .filter((p): p is AmazonOrderItem => Boolean(p && typeof p === 'object' && 'id' in p));
+
+        const teamMembers = ((membersRes.data || []) as Array<{ payload?: unknown }>)
+          .map((r) => r.payload)
+          .filter((p): p is RbacTeamMember => Boolean(p && typeof p === 'object' && 'id' in p));
+
+        const shops = ((shopsRes.data || []) as Array<{ payload?: unknown }>)
+          .map((r) => r.payload)
+          .filter((p): p is AmazonShop => Boolean(p && typeof p === 'object' && 'id' in p));
+
+        const exchangeRates = ((fxRes.data || []) as Array<{ payload?: unknown }>)
+          .map((r) => r.payload)
+          .filter((p): p is ExchangeRateItem => Boolean(p && typeof p === 'object' && 'id' in p));
+
+        tenantContexts[tenant.id] = {
+          tenantId: tenant.id,
+          pendingOrders,
+          teamMembers,
+          shops,
+          exchangeRates,
+          existingDomainCounts: {
+            orders: ordersCount,
+            warehouseLedgers: ledgersCount,
+            fbaShipments: fbaCount,
+            bomOrders: bomCount,
+          },
+        };
+      })
+    );
+
+    return {
+      status: 'LOADED',
+      message: `轻量同步上下文加载完成 (${candidates.length} 个活跃租户)`,
+      tenants,
+      tenantContexts,
+    };
+  } catch (err: unknown) {
+    return {
+      status: 'ERROR',
+      message: `加载轻量同步上下文异常: ${err instanceof Error ? err.message : String(err)}`,
+      tenants: [],
+      tenantContexts: {},
+    };
+  }
+}
+
 

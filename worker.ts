@@ -1,4 +1,5 @@
 import {
+  DEFAULT_SCHEDULER_INTERVAL_MINUTES,
   configureLingxingScheduler,
   getLingxingSchedulerStatus,
   hydrateLingxingSchedulerFromDatabase,
@@ -10,11 +11,10 @@ import { normalizeSupabaseProjectUrl } from './src/services/supabaseClient';
 import {
   ALLOWED_QUERY_ENTITIES,
   PAGE_ENTITY_REQUIREMENTS,
-  executePagedEntityQuery,
   fetchBootstrapFromSupabase,
-  fetchEntitySliceFromSupabase,
   fetchPageDataFromSupabase,
   invalidateBackendEntityCache,
+  queryEntityDirectFromSupabase,
 } from './src/services/backendDataEngine';
 import {
   authenticateCredentials,
@@ -28,7 +28,6 @@ import {
   type AuthSessionUser,
 } from './src/services/authService';
 import type { ErpEntityType } from './src/services/erpDatabaseService';
-import type { ExchangeRateItem } from './src/types/erp';
 
 export interface CloudflareAssetsBinding {
   fetch(input: Request | string, init?: RequestInit): Promise<Response>;
@@ -254,9 +253,13 @@ export function parseMcpResponseBody(rawText: string, contentType: string): unkn
   }
 }
 
-async function hydrateSchedulerStateFromWorkerEnv(env: CloudflareWorkerEnv) {
+async function hydrateSchedulerStateFromWorkerEnv(
+  env: CloudflareWorkerEnv,
+  forceRefresh = false
+) {
   const { config } = getEffectiveWorkerDbConfig(env);
-  const interval = Number(env.LINGXING_SYNC_INTERVAL_MINUTES) || 15;
+  const interval =
+    Number(env.LINGXING_SYNC_INTERVAL_MINUTES) || DEFAULT_SCHEDULER_INTERVAL_MINUTES;
   const orderDays = Number(env.LINGXING_ORDER_SYNC_DAYS) || 90;
   return hydrateLingxingSchedulerFromDatabase(
     isValidConfiguredPair(config.projectUrl, config.anonKey) ? config : null,
@@ -266,6 +269,7 @@ async function hydrateSchedulerStateFromWorkerEnv(env: CloudflareWorkerEnv) {
       defaultEnabled: true,
       skipIntervalTimer: true,
       cronSchedule: '*/15 * * * *',
+      forceRefresh,
     }
   );
 }
@@ -1303,30 +1307,7 @@ export async function handleWorkerRequest(
         : typeof tenantId === 'string'
         ? tenantId.trim()
         : undefined;
-    const sliceRes = await fetchEntitySliceFromSupabase(config, cleanEntity, cleanTenantId);
-    if (sliceRes.status !== 'LOADED') {
-      return jsonResponse({
-        ok: false,
-        entityType: cleanEntity,
-        page: 1,
-        pageSize: Number(pageSize) || 20,
-        totalItems: 0,
-        totalPages: 1,
-        items: [],
-        message: sliceRes.message,
-        latencyMs: Date.now() - startTime,
-      });
-    }
-
-    let exchangeRates: ExchangeRateItem[] | undefined;
-    if (cleanEntity === 'orders') {
-      const fxRes = await fetchEntitySliceFromSupabase(config, 'exchangeRates', cleanTenantId);
-      if (fxRes.status === 'LOADED') {
-        exchangeRates = fxRes.records as ExchangeRateItem[];
-      }
-    }
-
-    const paged = executePagedEntityQuery(sliceRes.records, {
+    const paged = await queryEntityDirectFromSupabase(config, {
       entityType: cleanEntity,
       tenantId: cleanTenantId,
       roleCode: typeof roleCode === 'string' ? roleCode.trim() : undefined,
@@ -1337,11 +1318,9 @@ export async function handleWorkerRequest(
       pageSize: Number(pageSize) || 20,
       search: typeof search === 'string' ? search : '',
       filters: filters && typeof filters === 'object' ? (filters as Record<string, unknown>) : {},
-      exchangeRates,
     });
 
     return jsonResponse({
-      ok: true,
       ...paged,
       latencyMs: Date.now() - startTime,
     });
@@ -1404,7 +1383,7 @@ export default {
   ): Promise<void> {
     ctx.waitUntil(
       (async () => {
-        const status = await hydrateSchedulerStateFromWorkerEnv(env);
+        const status = await hydrateSchedulerStateFromWorkerEnv(env, true);
         if (!shouldRunCloudflareCronNow()) {
           return;
         }

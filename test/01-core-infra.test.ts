@@ -47,13 +47,20 @@ import {
   isDemoFixtureRecord,
   mergeSyncedEntities,
 } from '../src/services/lingxingMcpSync';
-import { getLingxingSchedulerStatus } from '../src/services/lingxingAutoSyncRunner';
+import {
+  DEFAULT_SCHEDULER_INTERVAL_MINUTES,
+  getLingxingSchedulerStatus,
+  shouldSkipSlowDomainInIncrementalRun,
+} from '../src/services/lingxingAutoSyncRunner';
 import { createSignedSessionToken } from '../src/services/authService';
 import {
   BOOTSTRAP_ENTITY_TYPES,
   PAGE_ENTITY_REQUIREMENTS,
   ALLOWED_QUERY_ENTITIES,
+  SERVER_CACHE_TTL_MS,
+  buildOrderWindowCutoffDate,
   executePagedEntityQuery,
+  sanitizePostgrestSearchTerm,
 } from '../src/services/backendDataEngine';
 import {
   handleWorkerRequest,
@@ -1574,6 +1581,77 @@ test('01-core-infra: Cloudflare Workers full-stack adapter (wrangler.toml + work
   } finally {
     resetWorkerRuntimeDbConfigForTest();
   }
+});
+
+test('01-core-infra: Supabase egress protection uses lightweight sync context, tiered slow-domain skip, PostgREST pushdown & sanitized search (INFRA-ADV-16)', () => {
+  // 1) Cache TTL >= 5 min & default scheduled sync interval >= 60 min
+  assert.ok(SERVER_CACHE_TTL_MS >= 300_000, 'Backend cache TTL should be at least 5 minutes');
+  assert.ok(
+    DEFAULT_SCHEDULER_INTERVAL_MINUTES >= 60,
+    'Default scheduler sync interval should be at least 60 minutes to protect Supabase quota'
+  );
+
+  // 2) PostgREST search sanitization strips filter injection characters
+  const cleaned = sanitizePostgrestSearchTerm('B09TEST,payload->>tenantId.eq.other,(or)*%"\';  SKU-1 ');
+  assert.equal(/[,()'"\\*%;]/.test(cleaned), false);
+  assert.ok(cleaned.includes('B09TEST'));
+  assert.ok(cleaned.includes('SKU-1'));
+  assert.ok(sanitizePostgrestSearchTerm('A'.repeat(200)).length <= 80);
+
+  // 3) Bounded order date-window pushdown computes conservative lower-bound YYYY-MM-DD cutoffs
+  const refMs = Date.parse('2026-04-15T12:00:00Z');
+  assert.equal(buildOrderWindowCutoffDate('TODAY', refMs), '2026-04-13');
+  assert.equal(buildOrderWindowCutoffDate('YESTERDAY', refMs), '2026-04-12');
+  assert.equal(buildOrderWindowCutoffDate('7D', refMs), '2026-04-06');
+  assert.equal(buildOrderWindowCutoffDate('30D', refMs), '2026-03-14');
+
+  // 4) Tiered slow-domain cadence skips fresh slow domains in INCREMENTAL mode, never skips fast domains or FULL mode
+  const freshWm = {
+    lastSyncedAt: '2026-04-15 10:00:00',
+    mode: 'INCREMENTAL' as const,
+    strategy: 'FULL_SNAPSHOT' as const,
+  };
+  const staleWm = {
+    lastSyncedAt: '2026-04-15 03:00:00',
+    mode: 'INCREMENTAL' as const,
+    strategy: 'FULL_SNAPSHOT' as const,
+  };
+  assert.equal(
+    shouldSkipSlowDomainInIncrementalRun('SEARCH_TERMS', 'INCREMENTAL', freshWm, refMs),
+    true
+  );
+  assert.equal(
+    shouldSkipSlowDomainInIncrementalRun('SEARCH_TERMS', 'INCREMENTAL', staleWm, refMs),
+    false
+  );
+  assert.equal(
+    shouldSkipSlowDomainInIncrementalRun('SEARCH_TERMS', 'FULL', freshWm, refMs),
+    false
+  );
+  assert.equal(
+    shouldSkipSlowDomainInIncrementalRun('ORDERS', 'INCREMENTAL', freshWm, refMs),
+    false
+  );
+  assert.equal(
+    shouldSkipSlowDomainInIncrementalRun('LISTINGS', 'INCREMENTAL', freshWm, refMs),
+    false
+  );
+  assert.equal(
+    shouldSkipSlowDomainInIncrementalRun('SEARCH_TERMS', 'INCREMENTAL', null, refMs),
+    false
+  );
+
+  // 5) Static invariants on runner, db service, and server/worker query endpoints
+  const runnerSrc = fs.readFileSync('src/services/lingxingAutoSyncRunner.ts', 'utf8');
+  const dbSrc = fs.readFileSync('src/services/erpDatabaseService.ts', 'utf8');
+  const serverSrc = fs.readFileSync('server.ts', 'utf8');
+  const workerSrc = fs.readFileSync('worker.ts', 'utf8');
+  assert.equal(runnerSrc.includes('loadErpDatabaseSnapshot('), false);
+  assert.ok(runnerSrc.includes('loadLightweightSyncContext'));
+  assert.ok(dbSrc.includes("gte('payload->>purchaseDate'"));
+  assert.equal(/\.select\(\s*useOrderWindowGuard\s*\?\s*['"]record_id,\s*payload['"]/.test(dbSrc), false);
+  assert.ok(serverSrc.includes('queryEntityDirectFromSupabase'));
+  assert.ok(workerSrc.includes('queryEntityDirectFromSupabase'));
 });
 
 
